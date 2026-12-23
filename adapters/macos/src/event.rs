@@ -25,6 +25,8 @@ pub(crate) enum QueuedEvent {
         notification: &'static NSAccessibilityNotificationName,
     },
     NodeDestroyed(FullNodeId),
+    /// Some nodes have moved or changed their sizes.
+    BoundsChanged,
     Announcement {
         text: String,
         priority: NSAccessibilityPriorityLevel,
@@ -61,6 +63,19 @@ impl QueuedEvent {
                         )
                     };
                 }
+            }
+            Self::BoundsChanged => {
+                let Some(window) = context.view.load().and_then(|view| view.window()) else {
+                    return;
+                };
+                // VoiceOver doesn't draw its cursor again when the element
+                // that it's on moves or changes its size. The notifications
+                // that are meant for this either have no effect on it
+                // or make it announce the elements. This one makes it
+                // read the frames again without announcing anything.
+                unsafe {
+                    NSAccessibilityPostNotification(&window, NSAccessibilityCreatedNotification)
+                };
             }
             Self::Announcement { text, priority } => {
                 let view = match context.view.load() {
@@ -142,6 +157,7 @@ pub(crate) struct EventGenerator {
     events: Vec<QueuedEvent>,
     text_changed: HashSet<FullNodeId>,
     selected_rows_changed: HashSet<FullNodeId>,
+    bounds_changed: bool,
 }
 
 impl EventGenerator {
@@ -151,10 +167,14 @@ impl EventGenerator {
             events: Vec::new(),
             text_changed: HashSet::new(),
             selected_rows_changed: HashSet::new(),
+            bounds_changed: false,
         }
     }
 
-    pub(crate) fn into_result(self) -> QueuedEvents {
+    pub(crate) fn into_result(mut self) -> QueuedEvents {
+        if self.bounds_changed {
+            self.events.push(QueuedEvent::BoundsChanged);
+        }
         QueuedEvents::new(self.context, self.events)
     }
 
@@ -313,6 +333,11 @@ impl TreeChangeHandler for EventGenerator {
             || (old_filter_result != FilterResult::Include && new_node.is_selected() == Some(true))
         {
             self.enqueue_selected_rows_change_if_needed(new_node);
+        }
+        if old_filter_result == FilterResult::Include
+            && old_node.bounding_box() != new_node.bounding_box()
+        {
+            self.bounds_changed = true;
         }
     }
 
